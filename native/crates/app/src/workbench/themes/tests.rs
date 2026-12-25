@@ -657,14 +657,18 @@ impl super::KwinBlurIo for FakeKwin {
             *self.record.borrow_mut() = Some(original);
             *self.targets.borrow_mut() = targets;
         }
-        // Only the row this sync read is cleared: a successor's record written meanwhile stays.
-        if let Some(record) = record {
-            if self.stored_record().as_deref() == Some(record) {
-                *self.record.borrow_mut() = None;
-                self.targets.borrow_mut().clear();
+        match record {
+            // Only the row this sync read is cleared: a successor's record written meanwhile stays.
+            Some(record) => {
+                if self.stored_record().as_deref() == Some(record) {
+                    *self.record.borrow_mut() = None;
+                    self.targets.borrow_mut().clear();
+                }
+                true
             }
+            // No record was read: whether the file holds none, as the backend's `get_durable` answers.
+            None => self.stored_record().is_none(),
         }
-        true
     }
 }
 
@@ -885,6 +889,26 @@ fn kwin_sync_reads_kwin_again_before_writing_the_original_back() {
     assert_eq!(io.record(), None, "the stale record is cleared");
 }
 
+/// KConfig has no compare-and-swap: a strength chosen in System Settings while the entry saves its record is read
+/// again right before the override and captured as the desktop's own value instead of overwritten.
+#[test]
+fn kwin_sync_captures_a_strength_chosen_while_the_entry_saves_its_record() {
+    use super::{KwinOutcome, kwin_sync};
+    let io = FakeKwin::new(Some(8));
+    // Plasma commits 12 in System Settings while the entry writes its record, before the override lands.
+    io.plasma_change.set(Some(12));
+    let started = kwin_sync(None, Some(4), &io);
+    assert_eq!(started, KwinOutcome { available: true, in_force: Some(4), original: Some(Some(12)), reconciled: true });
+    assert_eq!(io.record(), Some(Some(12)), "the strength Plasma chose is the desktop's own, not the 8 it replaced");
+    assert_eq!(*io.targets.borrow(), [4]);
+    assert_eq!(io.key.get(), Some(4));
+    // The override's end puts Plasma's 12 back, not the stale 8.
+    let ended = kwin_sync(started.original, None, &io);
+    assert_eq!(ended, KwinOutcome { available: true, in_force: Some(12), original: None, reconciled: true });
+    assert_eq!(io.key.get(), Some(12));
+    assert_eq!(io.record(), None);
+}
+
 /// A stale-record cleanup clears the record this sync read: a successor process's newer record written meanwhile
 /// stays on file as its override's baseline.
 #[test]
@@ -900,6 +924,42 @@ fn kwin_sync_leaves_a_successors_record_when_clearing_a_stale_one() {
     assert_eq!(cleared, KwinOutcome { available: true, in_force: Some(10), original: None, reconciled: true });
     assert_eq!(io.record(), Some(Some(10)), "the successor's record is the one on file");
     assert_eq!(*io.targets.borrow(), [5], "with the target the successor wrote");
+}
+
+/// A sync that read no record does not report a successor's record cleared: the backend's `get_durable` answers
+/// with a row, so the cleanup stays pending and the successor's record stays on file.
+#[test]
+fn kwin_sync_keeps_a_successors_record_when_it_read_no_record_to_clear() {
+    use super::{KwinOutcome, kwin_sync};
+    let io = FakeKwin::new(Some(10));
+    // A baseline from an earlier sync, its record gone, and a successor writes its own before this sync's clear.
+    io.successor.set(Some((Some(10), vec![5])));
+    let cleared = kwin_sync(Some(Some(8)), None, &io);
+    assert_eq!(cleared, KwinOutcome { available: true, in_force: Some(10), original: Some(Some(8)), reconciled: false });
+    assert_eq!(io.record(), Some(Some(10)), "the successor's record stays on file");
+    assert_eq!(*io.targets.borrow(), [5], "with the target the successor wrote");
+}
+
+/// Every save is a row of its own: a successor process that saves the same baseline and target keeps its record on
+/// file past the predecessor's clear of the row it read, so an interrupted successor still has a baseline.
+#[test]
+fn a_successor_saving_the_same_record_keeps_a_row_of_its_own() {
+    use super::{KWIN_BLUR_ORIGINAL_KEY, KwinBackend, KwinBlurIo};
+    let dir = std::env::temp_dir().join(format!("code-gpui-themes-same-record-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let storage = Arc::new(Mutex::new(storage::Storage::open(&dir.join("storage.db"))));
+    let backend = KwinBackend { storage: storage.clone() };
+    assert!(backend.save_original(Some(8), &[4]));
+    let (first, _) = backend.saved_record().unwrap().expect("the first record is on file");
+    assert!(backend.save_original(Some(8), &[4]), "a successor saves the same baseline and target");
+    let (second, _) = backend.saved_record().unwrap().expect("the successor's record is on file");
+    assert_ne!(first, second, "each save writes a row of its own");
+    assert!(backend.clear_original(Some(&first)), "the predecessor's clear runs");
+    assert_eq!(backend.saved_record(), Ok(Some((second.clone(), vec![4]))), "the successor's record stays on file");
+    assert!(backend.clear_original(Some(&second)));
+    assert_eq!(storage.lock().unwrap().get_durable(KWIN_BLUR_ORIGINAL_KEY), Ok(None));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A retarget whose save the storage refused keeps the record (and target) of the override already in force, so a
@@ -1092,7 +1152,8 @@ fn a_refused_capture_leaves_no_queued_record_and_a_refused_retarget_keeps_the_ol
     drop(blocker);
     assert!(storage.lock().unwrap().set_durable("flush", "ok".into()));
     assert_eq!(read_record(&storage), Ok(Some(Some(8))), "the record of the override in force survives the refused retarget");
-    assert_eq!(io.backend().saved_record(), Ok(Some(("8:4".to_string(), vec![4]))), "with the target it was made for, not the refused 6");
+    let (record, targets) = io.backend().saved_record().unwrap().expect("the record is on file");
+    assert_eq!((super::decode_record(&record), targets), (Some((Some(8), vec![4])), vec![4]), "with the target it was made for, not the refused 6");
     let ended = kwin_sync(refused.original, None, &io);
     assert_eq!(ended, KwinOutcome { available: true, in_force: Some(8), original: None, reconciled: true });
     assert_eq!(io.key.get(), Some(8));
@@ -1124,7 +1185,8 @@ fn a_retarget_refused_twice_keeps_the_record_until_the_lock_clears() {
     drop(blocker);
     assert!(storage.lock().unwrap().set_durable("flush", "ok".into()), "a later write flushes the queued storage effects");
     assert_eq!(read_record(&storage), Ok(Some(Some(8))), "the record of the override in force survives the repeated refusals");
-    assert_eq!(io.backend().saved_record(), Ok(Some(("8:4".to_string(), vec![4]))), "with the target it was made for");
+    let (record, targets) = io.backend().saved_record().unwrap().expect("the record is on file");
+    assert_eq!((super::decode_record(&record), targets), (Some((Some(8), vec![4])), vec![4]), "with the target it was made for");
     let ended = kwin_sync(started.original, None, &io);
     assert_eq!(ended, KwinOutcome { available: true, in_force: Some(8), original: None, reconciled: true });
     assert_eq!(io.key.get(), Some(8));

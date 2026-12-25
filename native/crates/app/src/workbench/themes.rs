@@ -37,10 +37,12 @@ const KWIN_BLUR_DEFAULT: i64 = 15;
 const KWIN_BLUR_MIN: i64 = 1;
 const KWIN_BLUR_MAX: i64 = 15;
 /// The profile storage key that holds the desktop's own `Effect-blur/BlurStrength` and the strengths an override
-/// wrote: `<original>:<target>`, or `<original>:<previous>:<target>` while a retarget's write has not landed. The
-/// original is the number or `unset` when the kwinrc key was absent (KWin's default applied). Recovery writes the
-/// original back only while KWin still holds one of the recorded targets (or already holds the original), so a
-/// record that outlived its restore does not overwrite a strength chosen in Plasma afterwards.
+/// wrote: `<original>:<target>@<instance>`, or `<original>:<previous>:<target>@<instance>` while a retarget's write
+/// has not landed. The original is the number or `unset` when the kwinrc key was absent (KWin's default applied).
+/// Recovery writes the original back only while KWin still holds one of the recorded targets (or already holds the
+/// original), so a record that outlived its restore does not overwrite a strength chosen in Plasma afterwards. The
+/// instance is new on every save (`record_instance`), so a successor saving the same values still writes a row of
+/// its own that `Storage::delete_durable_while` clearing the record a sync read leaves alone.
 pub(super) const KWIN_BLUR_ORIGINAL_KEY: &str = "glass.kwinBlurOriginal";
 /// A KWin tool that has not exited by then is killed: every sync runs on the background executor, this bounds one call.
 #[cfg(target_os = "linux")]
@@ -1043,7 +1045,8 @@ fn sync_on_worker(original: Option<Option<i64>>, want: Option<i64>, storage: Arc
 
 /// The record `save_original` writes: the desktop's own strength (`None` for an absent kwinrc key) and the strengths
 /// the override wrote — the previous one while a retarget may not have landed, then the pending target — as
-/// `<original>:<target>` or `<original>:<previous>:<target>`.
+/// `<original>:<target>` or `<original>:<previous>:<target>`. The instance (`record_instance`) is appended by
+/// `save_original` as `@<instance>`; `decode_record` ignores it.
 fn encode_record(original: Option<i64>, targets: &[i64]) -> String {
     let mut record = match original {
         Some(strength) => strength.to_string(),
@@ -1056,11 +1059,22 @@ fn encode_record(original: Option<i64>, targets: &[i64]) -> String {
     record
 }
 
+/// The instance one save is written as: process and time and a counter, all in the record's text, so a successor
+/// that saves the same baseline and target writes a row `Storage::delete_durable_while` cannot take for the row a
+/// sync read.
+fn record_instance() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SAVED: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|elapsed| elapsed.as_nanos()).unwrap_or_default();
+    format!("{}-{nanos}-{}", std::process::id(), SAVED.fetch_add(1, Ordering::Relaxed))
+}
+
 /// One stored record: the desktop's own strength and the strengths the override wrote (the previous one, then the
 /// pending target). `None` when the value is no record (a word instead of a number, a missing part, more targets
-/// than a retarget keeps).
+/// than a retarget keeps). A trailing `@<instance>` is not part of the values.
 fn decode_record(stored: &str) -> Option<(Option<i64>, Vec<i64>)> {
-    let mut parts = stored.split(':');
+    let values = stored.split_once('@').map_or(stored, |(values, _)| values);
+    let mut parts = values.split(':');
     let original = match parts.next()? {
         "unset" => None,
         original => Some(original.parse().ok()?),
@@ -1208,7 +1222,9 @@ trait KwinBlurIo {
 /// this sync read, so a successor's newer record stays. A KWin at another strength was changed in Plasma after the
 /// record's restore: the stale record is cleared and nothing is written. The withdrawal reads KWin again after the
 /// storage read and right before the write, since KConfig has no compare-and-swap: a strength chosen in System
-/// Settings before that read is seen (the record is treated as stale) instead of overwritten. `reconciled` is true
+/// Settings before that read is seen (the record is treated as stale) instead of overwritten. The entry reads KWin
+/// again after the record is saved and right before the key changes, so a strength chosen meanwhile becomes the
+/// desktop's own value instead of being overwritten. `reconciled` is true
 /// only then: a read failure, a write KWin refused, a reconfiguration that did not answer or a record the storage
 /// refused leave the request pending.
 fn kwin_sync(original: Option<Option<i64>>, want: Option<i64>, io: &dyn KwinBlurIo) -> KwinOutcome {
@@ -1217,40 +1233,54 @@ fn kwin_sync(original: Option<Option<i64>>, want: Option<i64>, io: &dyn KwinBlur
         return KwinOutcome { available: false, in_force: None, original, reconciled: false };
     }
     if let Some(target) = want {
-        let Ok(before) = io.read() else {
+        let Ok(mut before) = io.read() else {
             // The strength KWin holds is unknown: writing now could overwrite it; the record stays as it was.
             return pending(original);
         };
-        let recorded = match io.saved_record() {
-            Ok(record) => record.map(|(_, targets)| targets).unwrap_or_default(),
-            Err(()) => return pending(original),
+        let mut recaptured = 0;
+        let (saved, targets) = loop {
+            let recorded = match io.saved_record() {
+                Ok(record) => record.map(|(_, targets)| targets).unwrap_or_default(),
+                Err(()) => return pending(original),
+            };
+            // A record whose saved strength KWin no longer holds, and that is no strength the override wrote either, was
+            // changed in Plasma after the record was made (a crash left it behind): the record is stale, so what KWin
+            // holds now is the desktop's own value, as the restore branch takes a stale record instead of writing over it.
+            let saved = match original {
+                Some(saved) if before == saved || recorded.iter().any(|recorded| before == Some(*recorded)) => Some(saved),
+                _ => Some(before),
+            };
+            // The strength KWin holds now, when the record wrote it, stays recoverable next to the target being written:
+            // a retarget whose write never lands leaves KWin on the previous override, and the restoration must still
+            // write the desktop's own value back instead of taking that strength for a later Plasma choice. Distinct
+            // targets only: a repeated failed reconciliation must not grow the record past the two `decode_record` reads.
+            let mut targets: Vec<i64> = recorded.into_iter().filter(|target| before == Some(*target)).collect();
+            targets.dedup();
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+            // On record before the key changes: a crash between the two can still be undone. The record is written again
+            // with every override — the storage may have lost it or still queue a delete from a restore that failed,
+            // and a later replay of that delete would leave the override with no baseline. A record the storage did not
+            // keep is no record: KWin is not overwritten without one, and the capture stays uncommitted so a withdrawal
+            // cancels it instead of writing it back over a value the user changed meanwhile. The record carries the
+            // targets too, so recovery never writes the original back over a strength the user chose in Plasma after a
+            // restore whose record outlived it.
+            if !io.save_original(saved.flatten(), &targets) {
+                return pending(original);
+            }
+            // KConfig has no compare-and-swap: the storage write takes time, so read KWin again right before the key
+            // changes; a strength chosen in System Settings meanwhile is captured as the desktop's own value instead
+            // of being overwritten. Bounded like the other retries: a desktop that keeps changing stays pending.
+            match io.read() {
+                Ok(after) if after == before => break (saved, targets),
+                Ok(after) if recaptured + 1 < KWIN_BLUR_ATTEMPTS => {
+                    recaptured += 1;
+                    before = after;
+                }
+                Ok(_) | Err(()) => return pending(original),
+            }
         };
-        // A record whose saved strength KWin no longer holds, and that is no strength the override wrote either, was
-        // changed in Plasma after the record was made (a crash left it behind): the record is stale, so what KWin
-        // holds now is the desktop's own value, as the restore branch takes a stale record instead of writing over it.
-        let saved = match original {
-            Some(saved) if before == saved || recorded.iter().any(|recorded| before == Some(*recorded)) => Some(saved),
-            _ => Some(before),
-        };
-        // The strength KWin holds now, when the record wrote it, stays recoverable next to the target being written:
-        // a retarget whose write never lands leaves KWin on the previous override, and the restoration must still
-        // write the desktop's own value back instead of taking that strength for a later Plasma choice. Distinct
-        // targets only: a repeated failed reconciliation must not grow the record past the two `decode_record` reads.
-        let mut targets: Vec<i64> = recorded.into_iter().filter(|target| before == Some(*target)).collect();
-        targets.dedup();
-        if !targets.contains(&target) {
-            targets.push(target);
-        }
-        // On record before the key changes: a crash between the two can still be undone. The record is written again
-        // with every override — the storage may have lost it or still queue a delete from a restore that failed,
-        // and a later replay of that delete would leave the override with no baseline. A record the storage did not
-        // keep is no record: KWin is not overwritten without one, and the capture stays uncommitted so a withdrawal
-        // cancels it instead of writing it back over a value the user changed meanwhile. The record carries the
-        // targets too, so recovery never writes the original back over a strength the user chose in Plasma after a
-        // restore whose record outlived it.
-        if !io.save_original(saved.flatten(), &targets) {
-            return pending(original);
-        }
         let configured = io.write(Some(target));
         match io.read() {
             Ok(after) => {
@@ -1362,7 +1392,7 @@ impl KwinBlurIo for KwinBackend {
     }
 
     fn save_original(&self, original: Option<i64>, targets: &[i64]) -> bool {
-        let record = encode_record(original, targets);
+        let record = format!("{}@{}", encode_record(original, targets), record_instance());
         let mut storage = self.storage.lock().unwrap();
         // What the record was, so a refused write leaves it as it was: a first capture leaves none, a retarget keeps
         // the override it was made for. The storage may still hold the refused write queued; writing (or deleting)
